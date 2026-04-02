@@ -1,0 +1,46 @@
+Build a fast, reliable image-duplicate removal tool in **Rust**.
+
+## Goal
+
+Create a tool that detects **only exact duplicate images with certainty** using a **hash-based approach**. The tool should **flag duplicates only when they are definitely identical**, not visually similar.
+
+## Requirements
+
+* Use **Rust** as the implementation language.
+* The duplicate detection must be **hash-based** and conservative:
+
+  * Only mark files as duplicates when the match is certain.
+  * Do **not** use perceptual similarity matching or fuzzy comparisons.
+* Make the tool **fast**, especially during hashing:
+
+  * Use a **multithreaded** solution for hashing and scanning.
+* Add a **configuration file** where the user can define:
+
+  * Preferred folders whose images should be kept when duplicates are found.
+* Duplicate resolution rules:
+
+  * If one duplicate is in a preferred folder and the other is not, keep the one in the preferred folder.
+  * If **both** duplicates are in preferred folders, the tool must **ask the user which one to keep**.
+* Include a **TUI** for review and decision-making.
+
+  * You may use **Ratatui** for the terminal UI.
+  * The tui should have a progressbar to show te user the scanning process for duplicates.
+  * after the scan there should be a summary: how many duplicates was found. how much space can we safe with removing the duplicates.
+
+## Quality requirements
+
+* Prioritize correctness and safety.
+* Include **tests** to reduce the risk of bugs.
+* The solution should be designed to be robust and practical for real usage.
+
+## Expected output
+
+Provide:
+
+1. A proposed architecture.
+2. The Rust crate/library choices.
+3. The config file format.
+4. The duplicate detection and resolution flow.
+5. The TUI interaction model.
+6. A testing strategy.
+7. The implementation.
