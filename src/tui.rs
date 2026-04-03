@@ -1,5 +1,6 @@
 use std::io::{self, Stdout};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -16,15 +17,21 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Gauge, List, ListItem, Paragraph, Wrap};
 
+use crate::cache::ScanCache;
 use crate::config::ResolvedConfig;
 use crate::duplicate::{
-    DeleteReport, DuplicateFile, DuplicateGroup, ScanPhase, ScanProgress, ScanReport,
+    DeleteMode, DeleteReport, DuplicateFile, DuplicateGroup, ScanPhase, ScanProgress, ScanReport,
     apply_deletions, scan_for_duplicates,
 };
 
-pub fn run(roots: Vec<PathBuf>, config: ResolvedConfig) -> Result<()> {
+pub fn run(
+    roots: Vec<PathBuf>,
+    config: ResolvedConfig,
+    cache_path: PathBuf,
+    dry_run: bool,
+) -> Result<()> {
     let mut terminal = init_terminal()?;
-    let result = run_app(&mut terminal, roots, config);
+    let result = run_app(&mut terminal, roots, config, cache_path, dry_run);
     restore_terminal(&mut terminal)?;
     result
 }
@@ -53,17 +60,24 @@ struct App {
     progress: ScanProgress,
     tick: usize,
     should_quit: bool,
+    dry_run: bool,
 }
 
 fn run_app(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     roots: Vec<PathBuf>,
     config: ResolvedConfig,
+    cache_path: PathBuf,
+    dry_run: bool,
 ) -> Result<()> {
     let (progress_tx, progress_rx) = unbounded();
     let (result_tx, result_rx) = unbounded();
+    let cache = Arc::new(Mutex::new(ScanCache::load(cache_path)?));
     std::thread::spawn(move || {
-        let result = scan_for_duplicates(&roots, &config, &progress_tx);
+        let result = scan_for_duplicates(&roots, &config, &progress_tx, Some(&cache));
+        if let Ok(cache) = cache.lock() {
+            let _ = cache.save();
+        }
         let _ = result_tx.send(result);
     });
 
@@ -80,6 +94,7 @@ fn run_app(
         },
         tick: 0,
         should_quit: false,
+        dry_run,
     };
 
     while !app.should_quit {
@@ -129,6 +144,9 @@ fn drain_scan_result(app: &mut App, rx: &Receiver<Result<ScanReport>>) {
                             "{} group(s) still require an explicit keep choice",
                             report.unresolved_groups()
                         )
+                    } else if app.dry_run {
+                        "Review the keep target for each group, then press a to simulate deletion"
+                            .to_string()
                     } else {
                         "Review the keep target for each group, then press a to delete the rest"
                             .to_string()
@@ -157,12 +175,12 @@ fn handle_key_event(app: &mut App, key: KeyCode) -> Result<()> {
         },
         Mode::Review(review) => match key {
             KeyCode::Char('q') | KeyCode::Esc => app.should_quit = true,
-            KeyCode::Up | KeyCode::Char('k') => review.select_previous_group(),
-            KeyCode::Down | KeyCode::Char('j') => review.select_next_group(),
-            KeyCode::Left | KeyCode::Char('h') => review.select_previous_file(),
-            KeyCode::Right | KeyCode::Char('l') => review.select_next_file(),
-            KeyCode::Enter | KeyCode::Char(' ') => review.confirm_selection(),
-            KeyCode::Char('n') => review.select_next_unresolved(),
+            KeyCode::Up | KeyCode::Char('k') => review.select_previous_group(app.dry_run),
+            KeyCode::Down | KeyCode::Char('j') => review.select_next_group(app.dry_run),
+            KeyCode::Left | KeyCode::Char('h') => review.select_previous_file(app.dry_run),
+            KeyCode::Right | KeyCode::Char('l') => review.select_next_file(app.dry_run),
+            KeyCode::Enter | KeyCode::Char(' ') => review.confirm_selection(app.dry_run),
+            KeyCode::Char('n') => review.select_next_unresolved(app.dry_run),
             KeyCode::Char('a') => {
                 if review.report.unresolved_groups() > 0 {
                     review.status = format!(
@@ -170,7 +188,12 @@ fn handle_key_event(app: &mut App, key: KeyCode) -> Result<()> {
                         review.report.unresolved_groups()
                     );
                 } else {
-                    let delete_report = apply_deletions(&review.report.groups)?;
+                    let mode = if app.dry_run {
+                        DeleteMode::DryRun
+                    } else {
+                        DeleteMode::Delete
+                    };
+                    let delete_report = apply_deletions(&review.report.groups, mode)?;
                     app.mode = Mode::Finished(FinishedState {
                         report: review.report.clone(),
                         delete_report: Some(delete_report),
@@ -201,37 +224,37 @@ impl ReviewState {
         &mut self.report.groups[self.selected_group]
     }
 
-    fn select_previous_group(&mut self) {
+    fn select_previous_group(&mut self, dry_run: bool) {
         if self.selected_group > 0 {
             self.selected_group -= 1;
             self.selected_file = 0;
-            self.refresh_status();
+            self.refresh_status(dry_run);
         }
     }
 
-    fn select_next_group(&mut self) {
+    fn select_next_group(&mut self, dry_run: bool) {
         if self.selected_group + 1 < self.report.groups.len() {
             self.selected_group += 1;
             self.selected_file = 0;
-            self.refresh_status();
+            self.refresh_status(dry_run);
         }
     }
 
-    fn select_previous_file(&mut self) {
+    fn select_previous_file(&mut self, dry_run: bool) {
         if self.selected_file > 0 {
             self.selected_file -= 1;
-            self.refresh_status();
+            self.refresh_status(dry_run);
         }
     }
 
-    fn select_next_file(&mut self) {
+    fn select_next_file(&mut self, dry_run: bool) {
         if self.selected_file + 1 < self.current_group().files.len() {
             self.selected_file += 1;
-            self.refresh_status();
+            self.refresh_status(dry_run);
         }
     }
 
-    fn select_next_unresolved(&mut self) {
+    fn select_next_unresolved(&mut self, dry_run: bool) {
         if let Some(index) = self
             .report
             .groups
@@ -250,17 +273,17 @@ impl ReviewState {
         {
             self.selected_group = index;
             self.selected_file = 0;
-            self.refresh_status();
+            self.refresh_status(dry_run);
         }
     }
 
-    fn confirm_selection(&mut self) {
+    fn confirm_selection(&mut self, dry_run: bool) {
         let selected_file = self.selected_file;
         self.current_group_mut().set_keep_index(selected_file);
-        self.refresh_status();
+        self.refresh_status(dry_run);
     }
 
-    fn refresh_status(&mut self) {
+    fn refresh_status(&mut self, dry_run: bool) {
         let unresolved = self.report.unresolved_groups();
         let current_group = self.current_group();
         self.status = if current_group.unresolved() {
@@ -268,6 +291,9 @@ impl ReviewState {
                 .to_string()
         } else if unresolved > 0 {
             format!("{unresolved} group(s) still require a keep choice")
+        } else if dry_run {
+            "All groups are resolved. Press a to simulate deletion without removing files."
+                .to_string()
         } else {
             "All groups are resolved. Press a to delete the selected duplicates.".to_string()
         };
@@ -318,8 +344,10 @@ fn draw_scanning(frame: &mut ratatui::Frame<'_>, progress: &ScanProgress, tick: 
             progress.discovered_images
         )),
         Line::from(format!(
-            "Hashed candidates: {} / {}",
-            progress.hashed_files, progress.hash_total
+            "{}: {} / {}",
+            phase_progress_label(&progress.phase),
+            progress.hashed_files,
+            progress.hash_total
         )),
         Line::from(format!(
             "Verified duplicate groups: {} / {}",
@@ -412,7 +440,7 @@ fn draw_review(frame: &mut ratatui::Frame<'_>, review: &ReviewState) {
     let footer = Paragraph::new(vec![
         Line::from(review.status.clone()),
         Line::from(
-            "Up/Down: groups  Left/Right: files  Enter: keep selected  n: next unresolved  a: delete duplicates  q: quit",
+            "Up/Down: groups  Left/Right: files  Enter: keep selected  n: next unresolved  a: apply action  q: quit",
         ),
     ])
     .wrap(Wrap { trim: true })
@@ -440,14 +468,28 @@ fn draw_finished(frame: &mut ratatui::Frame<'_>, finished: &FinishedState) {
     match &finished.delete_report {
         Some(report) => {
             lines.push(Line::from(""));
-            lines.push(Line::from(format!(
-                "Deleted files: {}",
-                report.deleted_files
-            )));
-            lines.push(Line::from(format!(
-                "Freed space: {}",
-                format_bytes(report.reclaimed_bytes)
-            )));
+            if report.dry_run {
+                lines.push(Line::from(format!(
+                    "Would delete files: {}",
+                    report.deleted_files
+                )));
+                lines.push(Line::from(format!(
+                    "Would free space: {}",
+                    format_bytes(report.reclaimed_bytes)
+                )));
+                lines.push(Line::from(
+                    "Dry run mode was enabled. No files were removed.",
+                ));
+            } else {
+                lines.push(Line::from(format!(
+                    "Deleted files: {}",
+                    report.deleted_files
+                )));
+                lines.push(Line::from(format!(
+                    "Freed space: {}",
+                    format_bytes(report.reclaimed_bytes)
+                )));
+            }
             lines.push(Line::from(""));
             lines.push(Line::from("Press Enter, Esc, or q to exit."));
         }
@@ -515,9 +557,8 @@ fn make_file_item(
 fn animated_ratio(progress: &ScanProgress, tick: usize) -> f64 {
     match progress.phase {
         ScanPhase::Discovering => {
-            let base = progress.ratio();
-            let wobble = ((tick % 20) as f64) / 200.0;
-            (base + wobble).clamp(0.02, 0.20)
+            let pulse = ((tick % 24) as f64) / 120.0;
+            (progress.ratio().max(0.06) + pulse).clamp(0.06, 0.24)
         }
         _ => progress.ratio(),
     }
@@ -526,9 +567,20 @@ fn animated_ratio(progress: &ScanProgress, tick: usize) -> f64 {
 fn phase_label(phase: &ScanPhase) -> &'static str {
     match phase {
         ScanPhase::Discovering => "Discovering files",
+        ScanPhase::Fingerprinting => "Fingerprinting size matches",
         ScanPhase::Hashing => "Hashing exact candidates",
         ScanPhase::Verifying => "Verifying byte-for-byte matches",
         ScanPhase::Finished => "Finished",
+    }
+}
+
+fn phase_progress_label(phase: &ScanPhase) -> &'static str {
+    match phase {
+        ScanPhase::Discovering => "Current work",
+        ScanPhase::Fingerprinting => "Fingerprinted candidates",
+        ScanPhase::Hashing => "Hashed candidates",
+        ScanPhase::Verifying => "Current work",
+        ScanPhase::Finished => "Hashed candidates",
     }
 }
 
@@ -605,10 +657,47 @@ mod tests {
             status: String::new(),
         };
 
-        review.confirm_selection();
+        review.confirm_selection(false);
 
         assert_eq!(review.report.groups[0].keep_index, 1);
         assert!(review.report.groups[0].user_confirmed);
         assert_eq!(review.report.unresolved_groups(), 0);
+    }
+
+    #[test]
+    fn dry_run_status_mentions_simulation() {
+        let mut review = ReviewState {
+            report: ScanReport {
+                scanned_images: 2,
+                hashed_candidates: 2,
+                duplicate_groups: 1,
+                duplicate_files: 1,
+                reclaimable_bytes: 12,
+                groups: vec![DuplicateGroup {
+                    files: vec![
+                        DuplicateFile {
+                            path: Path::new("a.jpg").to_path_buf(),
+                            size: 12,
+                            preferred: false,
+                        },
+                        DuplicateFile {
+                            path: Path::new("b.jpg").to_path_buf(),
+                            size: 12,
+                            preferred: false,
+                        },
+                    ],
+                    keep_index: 0,
+                    needs_user_choice: false,
+                    user_confirmed: true,
+                }],
+            },
+            selected_group: 0,
+            selected_file: 0,
+            status: String::new(),
+        };
+
+        review.refresh_status(true);
+
+        assert!(review.status.contains("simulate deletion"));
     }
 }

@@ -1,22 +1,34 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result, anyhow, bail};
 use crossbeam_channel::Sender;
 use ignore::{WalkBuilder, WalkState};
+use rayon::ThreadPoolBuilder;
 use rayon::prelude::*;
 
+use crate::cache::{FileStamp, ScanCache};
 use crate::config::ResolvedConfig;
 
 const HASH_BUFFER_SIZE: usize = 1024 * 128;
 const COMPARE_BUFFER_SIZE: usize = 1024 * 128;
+const FINGERPRINT_WINDOW_SIZE: usize = 1024 * 64;
+const THREAD_BUFFER_SIZE: usize = 2 * 1024 * 1024;
+const MIN_FINGERPRINT_CACHE_SIZE: u64 = 256 * 1024;
+const MIN_FULL_HASH_CACHE_SIZE: u64 = 256 * 1024;
 const IMAGE_EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "png", "gif", "bmp", "webp", "tif", "tiff", "heic", "heif", "avif",
 ];
+
+thread_local! {
+    static THREAD_BUFFER: RefCell<Vec<u8>> = RefCell::new(vec![0u8; THREAD_BUFFER_SIZE]);
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DuplicateFile {
@@ -47,11 +59,19 @@ pub struct ScanReport {
 pub struct DeleteReport {
     pub deleted_files: usize,
     pub reclaimed_bytes: u64,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteMode {
+    Delete,
+    DryRun,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScanPhase {
     Discovering,
+    Fingerprinting,
     Hashing,
     Verifying,
     Finished,
@@ -72,12 +92,22 @@ pub struct ScanProgress {
 struct CandidateFile {
     path: PathBuf,
     size: u64,
+    stamp: FileStamp,
+}
+
+#[derive(Debug, Clone)]
+struct FingerprintedFile {
+    path: PathBuf,
+    size: u64,
+    stamp: FileStamp,
+    fingerprint: [u8; 32],
 }
 
 #[derive(Debug, Clone)]
 struct HashedFile {
     path: PathBuf,
     size: u64,
+    stamp: FileStamp,
     hash: [u8; 32],
 }
 
@@ -120,9 +150,12 @@ impl ScanProgress {
             ScanPhase::Discovering => {
                 let discovered = self.discovered_images as f64;
                 let ramp = 1.0 - (1.0 / (1.0 + discovered / 100.0));
-                (ramp * 0.20).clamp(0.0, 0.20)
+                (ramp * 0.10).clamp(0.0, 0.10)
             }
-            ScanPhase::Hashing => 0.20 + (fraction(self.hashed_files, self.hash_total) * 0.60),
+            ScanPhase::Fingerprinting => {
+                0.10 + (fraction(self.hashed_files, self.hash_total) * 0.30)
+            }
+            ScanPhase::Hashing => 0.40 + (fraction(self.hashed_files, self.hash_total) * 0.40),
             ScanPhase::Verifying => {
                 0.80 + (fraction(self.verified_groups, self.verify_total) * 0.20)
             }
@@ -135,6 +168,7 @@ pub fn scan_for_duplicates(
     roots: &[PathBuf],
     config: &ResolvedConfig,
     progress_tx: &Sender<ScanProgress>,
+    cache: Option<&Arc<Mutex<ScanCache>>>,
 ) -> Result<ScanReport> {
     progress_tx
         .send(ScanProgress {
@@ -163,7 +197,46 @@ pub fn scan_for_duplicates(
         .flatten()
         .collect::<Vec<_>>();
 
-    let hashed_candidates = hash_candidates.len();
+    let fingerprint_candidates = hash_candidates.len();
+    progress_tx
+        .send(ScanProgress {
+            phase: ScanPhase::Fingerprinting,
+            discovered_images: scanned_images,
+            hashed_files: 0,
+            hash_total: fingerprint_candidates,
+            verified_groups: 0,
+            verify_total: 0,
+            message: if fingerprint_candidates == 0 {
+                "No same-size candidates required fingerprinting".to_string()
+            } else {
+                format!("Fingerprinting {fingerprint_candidates} same-size candidates")
+            },
+        })
+        .ok();
+
+    let fingerprinted =
+        fingerprint_candidates_in_parallel(hash_candidates, scanned_images, progress_tx, cache)?;
+
+    let mut by_fingerprint: HashMap<(u64, [u8; 32]), Vec<FingerprintedFile>> = HashMap::new();
+    for file in fingerprinted {
+        by_fingerprint
+            .entry((file.size, file.fingerprint))
+            .or_default()
+            .push(file);
+    }
+
+    let full_hash_candidates = by_fingerprint
+        .into_values()
+        .filter(|group| group.len() > 1)
+        .flatten()
+        .map(|file| CandidateFile {
+            path: file.path,
+            size: file.size,
+            stamp: file.stamp,
+        })
+        .collect::<Vec<_>>();
+
+    let hashed_candidates = full_hash_candidates.len();
     progress_tx
         .send(ScanProgress {
             phase: ScanPhase::Hashing,
@@ -173,14 +246,15 @@ pub fn scan_for_duplicates(
             verified_groups: 0,
             verify_total: 0,
             message: if hashed_candidates == 0 {
-                "No same-size candidates required hashing".to_string()
+                "No fingerprint matches required full hashing".to_string()
             } else {
-                format!("Hashing {hashed_candidates} candidate files")
+                format!("Hashing {hashed_candidates} likely duplicate files")
             },
         })
         .ok();
 
-    let hashed = hash_candidates_in_parallel(hash_candidates, scanned_images, progress_tx)?;
+    let hashed =
+        hash_candidates_in_parallel(full_hash_candidates, scanned_images, progress_tx, cache)?;
 
     let mut by_hash: HashMap<(u64, [u8; 32]), Vec<HashedFile>> = HashMap::new();
     for file in hashed {
@@ -250,7 +324,7 @@ pub fn scan_for_duplicates(
     })
 }
 
-pub fn apply_deletions(groups: &[DuplicateGroup]) -> Result<DeleteReport> {
+pub fn apply_deletions(groups: &[DuplicateGroup], mode: DeleteMode) -> Result<DeleteReport> {
     if groups.iter().any(DuplicateGroup::unresolved) {
         bail!("cannot delete files while duplicate groups still require a choice");
     }
@@ -264,8 +338,10 @@ pub fn apply_deletions(groups: &[DuplicateGroup]) -> Result<DeleteReport> {
                 continue;
             }
 
-            fs::remove_file(&file.path)
-                .with_context(|| format!("failed to delete {}", file.path.display()))?;
+            if mode == DeleteMode::Delete {
+                fs::remove_file(&file.path)
+                    .with_context(|| format!("failed to delete {}", file.path.display()))?;
+            }
             deleted_files += 1;
             reclaimed_bytes = reclaimed_bytes.saturating_add(file.size);
         }
@@ -274,6 +350,7 @@ pub fn apply_deletions(groups: &[DuplicateGroup]) -> Result<DeleteReport> {
     Ok(DeleteReport {
         deleted_files,
         reclaimed_bytes,
+        dry_run: mode == DeleteMode::DryRun,
     })
 }
 
@@ -361,17 +438,21 @@ fn discover_image_files(
 }
 
 fn load_candidates(paths: &[PathBuf]) -> Result<Vec<CandidateFile>> {
-    let results = paths
-        .par_iter()
-        .map(|path| -> Result<CandidateFile> {
-            let metadata = fs::metadata(path)
-                .with_context(|| format!("failed to read metadata for {}", path.display()))?;
-            Ok(CandidateFile {
-                path: path.clone(),
-                size: metadata.len(),
+    let pool = io_thread_pool()?;
+    let results = pool.install(|| {
+        paths
+            .par_iter()
+            .map(|path| -> Result<CandidateFile> {
+                let metadata = fs::metadata(path)
+                    .with_context(|| format!("failed to read metadata for {}", path.display()))?;
+                Ok(CandidateFile {
+                    path: path.clone(),
+                    size: metadata.len(),
+                    stamp: modified_stamp(&metadata)?,
+                })
             })
-        })
-        .collect::<Vec<_>>();
+            .collect::<Vec<_>>()
+    });
 
     let mut candidates = Vec::with_capacity(results.len());
     for result in results {
@@ -380,52 +461,244 @@ fn load_candidates(paths: &[PathBuf]) -> Result<Vec<CandidateFile>> {
     Ok(candidates)
 }
 
+fn split_fingerprint_cache_hits(
+    candidates: Vec<CandidateFile>,
+    cache: Option<&Arc<Mutex<ScanCache>>>,
+) -> (Vec<FingerprintedFile>, Vec<CandidateFile>) {
+    let Some(cache) = cache else {
+        return (Vec::new(), candidates);
+    };
+    let Ok(cache) = cache.lock() else {
+        return (Vec::new(), candidates);
+    };
+
+    let mut cached = Vec::new();
+    let mut pending = Vec::new();
+    for candidate in candidates {
+        if candidate.size >= MIN_FINGERPRINT_CACHE_SIZE {
+            if let Some(fingerprint) =
+                cache.get_fingerprint(&candidate.path, candidate.size, candidate.stamp)
+            {
+                cached.push(FingerprintedFile {
+                    path: candidate.path,
+                    size: candidate.size,
+                    stamp: candidate.stamp,
+                    fingerprint,
+                });
+                continue;
+            }
+        }
+        pending.push(candidate);
+    }
+
+    (cached, pending)
+}
+
+fn split_full_hash_cache_hits(
+    candidates: Vec<CandidateFile>,
+    cache: Option<&Arc<Mutex<ScanCache>>>,
+) -> (Vec<HashedFile>, Vec<CandidateFile>) {
+    let Some(cache) = cache else {
+        return (Vec::new(), candidates);
+    };
+    let Ok(cache) = cache.lock() else {
+        return (Vec::new(), candidates);
+    };
+
+    let mut cached = Vec::new();
+    let mut pending = Vec::new();
+    for candidate in candidates {
+        if candidate.size >= MIN_FULL_HASH_CACHE_SIZE {
+            if let Some(hash) =
+                cache.get_full_hash(&candidate.path, candidate.size, candidate.stamp)
+            {
+                cached.push(HashedFile {
+                    path: candidate.path,
+                    size: candidate.size,
+                    stamp: candidate.stamp,
+                    hash,
+                });
+                continue;
+            }
+        }
+        pending.push(candidate);
+    }
+
+    (cached, pending)
+}
+
+fn store_fingerprint_batch(cache: Option<&Arc<Mutex<ScanCache>>>, files: &[FingerprintedFile]) {
+    let Some(cache) = cache else {
+        return;
+    };
+    let Ok(mut cache) = cache.lock() else {
+        return;
+    };
+
+    for file in files {
+        if file.size >= MIN_FINGERPRINT_CACHE_SIZE {
+            cache.set_fingerprint(&file.path, file.size, file.stamp, file.fingerprint);
+        }
+    }
+}
+
+fn store_full_hash_batch(cache: Option<&Arc<Mutex<ScanCache>>>, files: &[HashedFile]) {
+    let Some(cache) = cache else {
+        return;
+    };
+    let Ok(mut cache) = cache.lock() else {
+        return;
+    };
+
+    for file in files {
+        if file.size >= MIN_FULL_HASH_CACHE_SIZE {
+            cache.set_full_hash(&file.path, file.size, file.stamp, file.hash);
+        }
+    }
+}
+
 fn hash_candidates_in_parallel(
     candidates: Vec<CandidateFile>,
     scanned_images: usize,
     progress_tx: &Sender<ScanProgress>,
+    cache: Option<&Arc<Mutex<ScanCache>>>,
 ) -> Result<Vec<HashedFile>> {
-    let total = candidates.len();
+    let (mut cached, pending) = split_full_hash_cache_hits(candidates, cache);
+    let total = cached.len() + pending.len();
     if total == 0 {
         return Ok(Vec::new());
     }
 
-    let completed = AtomicUsize::new(0);
-    let results = candidates
-        .into_par_iter()
-        .map_with(
-            progress_tx.clone(),
-            |progress_tx, candidate| -> Result<HashedFile> {
-                let hash = hash_file(&candidate.path)?;
-                let count = completed.fetch_add(1, Ordering::Relaxed) + 1;
-                if count == total || count % 10 == 0 {
-                    progress_tx
-                        .send(ScanProgress {
-                            phase: ScanPhase::Hashing,
-                            discovered_images: scanned_images,
-                            hashed_files: count,
-                            hash_total: total,
-                            verified_groups: 0,
-                            verify_total: 0,
-                            message: format!("Hashed {count} / {total} candidate files"),
-                        })
-                        .ok();
-                }
+    if pending.is_empty() {
+        progress_tx
+            .send(ScanProgress {
+                phase: ScanPhase::Hashing,
+                discovered_images: scanned_images,
+                hashed_files: total,
+                hash_total: total,
+                verified_groups: 0,
+                verify_total: 0,
+                message: format!("Hashed {total} / {total} candidate files"),
+            })
+            .ok();
+        return Ok(cached);
+    }
 
-                Ok(HashedFile {
-                    path: candidate.path,
-                    size: candidate.size,
-                    hash,
-                })
-            },
-        )
-        .collect::<Vec<_>>();
+    let completed = AtomicUsize::new(cached.len());
+    let pool = io_thread_pool()?;
+    let results = pool.install(|| {
+        pending
+            .into_par_iter()
+            .with_max_len(3)
+            .map_with(
+                progress_tx.clone(),
+                |progress_tx, candidate| -> Result<HashedFile> {
+                    let hash = hash_file(&candidate.path)?;
+                    let count = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                    if count == total || count % 10 == 0 {
+                        progress_tx
+                            .send(ScanProgress {
+                                phase: ScanPhase::Hashing,
+                                discovered_images: scanned_images,
+                                hashed_files: count,
+                                hash_total: total,
+                                verified_groups: 0,
+                                verify_total: 0,
+                                message: format!("Hashed {count} / {total} candidate files"),
+                            })
+                            .ok();
+                    }
 
-    let mut hashed = Vec::with_capacity(results.len());
+                    Ok(HashedFile {
+                        path: candidate.path,
+                        size: candidate.size,
+                        stamp: candidate.stamp,
+                        hash,
+                    })
+                },
+            )
+            .collect::<Vec<_>>()
+    });
+
+    let mut hashed = Vec::with_capacity(cached.len() + results.len());
     for result in results {
         hashed.push(result?);
     }
-    Ok(hashed)
+    store_full_hash_batch(cache, &hashed);
+    cached.extend(hashed);
+    Ok(cached)
+}
+
+fn fingerprint_candidates_in_parallel(
+    candidates: Vec<CandidateFile>,
+    scanned_images: usize,
+    progress_tx: &Sender<ScanProgress>,
+    cache: Option<&Arc<Mutex<ScanCache>>>,
+) -> Result<Vec<FingerprintedFile>> {
+    let (mut cached, pending) = split_fingerprint_cache_hits(candidates, cache);
+    let total = cached.len() + pending.len();
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+
+    if pending.is_empty() {
+        progress_tx
+            .send(ScanProgress {
+                phase: ScanPhase::Fingerprinting,
+                discovered_images: scanned_images,
+                hashed_files: total,
+                hash_total: total,
+                verified_groups: 0,
+                verify_total: 0,
+                message: format!("Fingerprinted {total} / {total} candidate files"),
+            })
+            .ok();
+        return Ok(cached);
+    }
+
+    let completed = AtomicUsize::new(cached.len());
+    let pool = io_thread_pool()?;
+    let results = pool.install(|| {
+        pending
+            .into_par_iter()
+            .with_max_len(3)
+            .map_with(
+                progress_tx.clone(),
+                |progress_tx, candidate| -> Result<FingerprintedFile> {
+                    let fingerprint = fingerprint_file(&candidate.path, candidate.size)?;
+                    let count = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                    if count == total || count % 25 == 0 {
+                        progress_tx
+                            .send(ScanProgress {
+                                phase: ScanPhase::Fingerprinting,
+                                discovered_images: scanned_images,
+                                hashed_files: count,
+                                hash_total: total,
+                                verified_groups: 0,
+                                verify_total: 0,
+                                message: format!("Fingerprinted {count} / {total} candidate files"),
+                            })
+                            .ok();
+                    }
+
+                    Ok(FingerprintedFile {
+                        path: candidate.path,
+                        size: candidate.size,
+                        stamp: candidate.stamp,
+                        fingerprint,
+                    })
+                },
+            )
+            .collect::<Vec<_>>()
+    });
+
+    let mut fingerprinted = Vec::with_capacity(cached.len() + results.len());
+    for result in results {
+        fingerprinted.push(result?);
+    }
+    store_fingerprint_batch(cache, &fingerprinted);
+    cached.extend(fingerprinted);
+    Ok(cached)
 }
 
 fn verify_exact_groups(
@@ -441,30 +714,36 @@ fn verify_exact_groups(
 
     let total_groups = hash_groups.len();
     let completed = AtomicUsize::new(0);
-    let results = hash_groups
-        .into_par_iter()
-        .map_with(
-            progress_tx.clone(),
-            |progress_tx, group| -> Result<Vec<DuplicateGroup>> {
-                let clustered = cluster_exact_matches(group, config)?;
-                let count = completed.fetch_add(1, Ordering::Relaxed) + 1;
-                if count == total_groups || count % 5 == 0 {
-                    progress_tx
-                        .send(ScanProgress {
-                            phase: ScanPhase::Verifying,
-                            discovered_images: scanned_images,
-                            hashed_files: hashed_candidates,
-                            hash_total: hashed_candidates,
-                            verified_groups: count,
-                            verify_total: total_groups,
-                            message: format!("Verified {count} / {total_groups} duplicate groups"),
-                        })
-                        .ok();
-                }
-                Ok(clustered)
-            },
-        )
-        .collect::<Vec<_>>();
+    let pool = io_thread_pool()?;
+    let results = pool.install(|| {
+        hash_groups
+            .into_par_iter()
+            .with_max_len(3)
+            .map_with(
+                progress_tx.clone(),
+                |progress_tx, group| -> Result<Vec<DuplicateGroup>> {
+                    let clustered = cluster_exact_matches(group, config)?;
+                    let count = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                    if count == total_groups || count % 5 == 0 {
+                        progress_tx
+                            .send(ScanProgress {
+                                phase: ScanPhase::Verifying,
+                                discovered_images: scanned_images,
+                                hashed_files: hashed_candidates,
+                                hash_total: hashed_candidates,
+                                verified_groups: count,
+                                verify_total: total_groups,
+                                message: format!(
+                                    "Verified {count} / {total_groups} duplicate groups"
+                                ),
+                            })
+                            .ok();
+                    }
+                    Ok(clustered)
+                },
+            )
+            .collect::<Vec<_>>()
+    });
 
     let mut groups = Vec::new();
     for result in results {
@@ -537,19 +816,75 @@ fn hash_file(path: &Path) -> Result<[u8; 32]> {
     let file = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
     let mut reader = BufReader::new(file);
     let mut hasher = blake3::Hasher::new();
-    let mut buffer = [0u8; HASH_BUFFER_SIZE];
+    THREAD_BUFFER.with(|buffer| -> Result<[u8; 32]> {
+        let mut buffer = buffer.borrow_mut();
+        let chunk_len = HASH_BUFFER_SIZE.min(buffer.len());
 
-    loop {
-        let read = reader
-            .read(&mut buffer)
-            .with_context(|| format!("failed to read {}", path.display()))?;
-        if read == 0 {
-            break;
+        loop {
+            let read = reader
+                .read(&mut buffer[..chunk_len])
+                .with_context(|| format!("failed to read {}", path.display()))?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
         }
-        hasher.update(&buffer[..read]);
-    }
 
-    Ok(*hasher.finalize().as_bytes())
+        Ok(*hasher.finalize().as_bytes())
+    })
+}
+
+fn fingerprint_file(path: &Path, size: u64) -> Result<[u8; 32]> {
+    let mut file =
+        File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&size.to_le_bytes());
+    THREAD_BUFFER.with(|buffer| -> Result<[u8; 32]> {
+        let mut buffer = buffer.borrow_mut();
+        let window_len = FINGERPRINT_WINDOW_SIZE.min(buffer.len());
+        let window = &mut buffer[..window_len];
+
+        let head_read = file
+            .read(window)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        hasher.update(&window[..head_read]);
+
+        if size as usize > window_len {
+            let tail_offset = size.saturating_sub(window_len as u64);
+            file.seek(SeekFrom::Start(tail_offset))
+                .with_context(|| format!("failed to seek {}", path.display()))?;
+            let tail_read = file
+                .read(window)
+                .with_context(|| format!("failed to read {}", path.display()))?;
+            hasher.update(&window[..tail_read]);
+        }
+
+        Ok(*hasher.finalize().as_bytes())
+    })
+}
+
+fn modified_stamp(metadata: &fs::Metadata) -> Result<FileStamp> {
+    let modified = metadata
+        .modified()
+        .context("failed to read file modification time")?;
+    let duration = modified.duration_since(UNIX_EPOCH).unwrap_or_default();
+    Ok(FileStamp {
+        modified_secs: duration.as_secs(),
+        modified_nanos: duration.subsec_nanos(),
+    })
+}
+
+fn io_thread_pool() -> Result<rayon::ThreadPool> {
+    ThreadPoolBuilder::new()
+        .num_threads(io_parallelism())
+        .build()
+        .context("failed to create I/O thread pool")
+}
+
+fn io_parallelism() -> usize {
+    std::thread::available_parallelism()
+        .map(|threads| threads.get().clamp(1, 4))
+        .unwrap_or(4)
 }
 
 fn files_are_identical(left: &Path, right: &Path) -> Result<bool> {
@@ -614,6 +949,8 @@ fn is_supported_image(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
+
     use crossbeam_channel::unbounded;
     use tempfile::tempdir;
 
@@ -637,7 +974,7 @@ mod tests {
         let config = ResolvedConfig::new(vec![preferred_dir.clone()]);
         let (tx, _rx) = unbounded();
 
-        let report = scan_for_duplicates(&[temp.path().to_path_buf()], &config, &tx).unwrap();
+        let report = scan_for_duplicates(&[temp.path().to_path_buf()], &config, &tx, None).unwrap();
 
         assert_eq!(report.duplicate_groups, 1);
         assert_eq!(report.groups[0].files.len(), 2);
@@ -663,7 +1000,7 @@ mod tests {
         let config = ResolvedConfig::new(vec![preferred_a.clone(), preferred_b.clone()]);
         let (tx, _rx) = unbounded();
 
-        let report = scan_for_duplicates(&[temp.path().to_path_buf()], &config, &tx).unwrap();
+        let report = scan_for_duplicates(&[temp.path().to_path_buf()], &config, &tx, None).unwrap();
 
         assert_eq!(report.duplicate_groups, 1);
         assert!(report.groups[0].needs_user_choice);
@@ -682,6 +1019,7 @@ mod tests {
             &[temp.path().to_path_buf()],
             &ResolvedConfig::default(),
             &tx,
+            None,
         )
         .unwrap();
 
@@ -715,11 +1053,99 @@ mod tests {
             user_confirmed: true,
         };
 
-        let report = apply_deletions(&[group]).unwrap();
+        let report = apply_deletions(&[group], DeleteMode::Delete).unwrap();
 
         assert_eq!(report.deleted_files, 1);
         assert_eq!(report.reclaimed_bytes, 4);
+        assert!(!report.dry_run);
         assert!(keep.exists());
         assert!(!delete.exists());
+    }
+
+    #[test]
+    fn dry_run_reports_deletions_without_removing_files() {
+        let temp = tempdir().unwrap();
+        let keep = temp.path().join("keep.jpg");
+        let delete = temp.path().join("delete.jpg");
+        write_file(&keep, b"same");
+        write_file(&delete, b"same");
+
+        let group = DuplicateGroup {
+            files: vec![
+                DuplicateFile {
+                    path: keep.clone(),
+                    size: 4,
+                    preferred: false,
+                },
+                DuplicateFile {
+                    path: delete.clone(),
+                    size: 4,
+                    preferred: false,
+                },
+            ],
+            keep_index: 0,
+            needs_user_choice: false,
+            user_confirmed: true,
+        };
+
+        let report = apply_deletions(&[group], DeleteMode::DryRun).unwrap();
+
+        assert_eq!(report.deleted_files, 1);
+        assert_eq!(report.reclaimed_bytes, 4);
+        assert!(report.dry_run);
+        assert!(keep.exists());
+        assert!(delete.exists());
+    }
+
+    #[test]
+    fn fingerprint_cache_hits_are_resolved_before_parallel_work() {
+        let temp = tempdir().unwrap();
+        let cache_path = temp.path().join("cache.toml");
+        let image_path = temp.path().join("cached.jpg");
+        let stamp = FileStamp {
+            modified_secs: 10,
+            modified_nanos: 20,
+        };
+        let candidate = CandidateFile {
+            path: image_path.clone(),
+            size: MIN_FINGERPRINT_CACHE_SIZE,
+            stamp,
+        };
+
+        let mut cache = ScanCache::load(cache_path).unwrap();
+        cache.set_fingerprint(&image_path, candidate.size, stamp, [3u8; 32]);
+        let cache = Arc::new(Mutex::new(cache));
+
+        let (cached, pending) = split_fingerprint_cache_hits(vec![candidate], Some(&cache));
+
+        assert_eq!(cached.len(), 1);
+        assert!(pending.is_empty());
+        assert_eq!(cached[0].fingerprint, [3u8; 32]);
+    }
+
+    #[test]
+    fn small_files_skip_full_hash_cache_reuse() {
+        let temp = tempdir().unwrap();
+        let cache_path = temp.path().join("cache.toml");
+        let image_path = temp.path().join("small.jpg");
+        let stamp = FileStamp {
+            modified_secs: 30,
+            modified_nanos: 40,
+        };
+        let candidate = CandidateFile {
+            path: image_path.clone(),
+            size: MIN_FULL_HASH_CACHE_SIZE - 1,
+            stamp,
+        };
+
+        let mut cache = ScanCache::load(cache_path).unwrap();
+        cache.set_full_hash(&image_path, candidate.size, stamp, [4u8; 32]);
+        let cache = Arc::new(Mutex::new(cache));
+
+        let (cached, pending) = split_full_hash_cache_hits(vec![candidate.clone()], Some(&cache));
+
+        assert!(cached.is_empty());
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].path, candidate.path);
     }
 }

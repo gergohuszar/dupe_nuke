@@ -18,13 +18,17 @@ struct Cli {
 
     #[arg(short, long, value_name = "FILE")]
     config: Option<PathBuf>,
+
+    #[arg(long)]
+    dry_run: bool,
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let roots = resolve_roots(&cli.roots)?;
     let config = load_config(cli.config.as_deref())?;
-    tui::run(roots, config)
+    let cache_path = resolve_cache_path(cli.config.as_deref())?;
+    tui::run(roots, config, cache_path, cli.dry_run)
 }
 
 fn resolve_roots(roots: &[PathBuf]) -> Result<Vec<PathBuf>> {
@@ -45,4 +49,16 @@ fn resolve_roots(roots: &[PathBuf]) -> Result<Vec<PathBuf>> {
 
 fn display_path(path: &Path) -> String {
     path.to_string_lossy().into_owned()
+}
+
+fn resolve_cache_path(config_path: Option<&Path>) -> Result<PathBuf> {
+    let base_dir = match config_path {
+        Some(path) => path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(".")),
+        None => std::env::current_dir().context("failed to determine current directory")?,
+    };
+
+    Ok(base_dir.join("duplicate-remover-cache.toml"))
 }
