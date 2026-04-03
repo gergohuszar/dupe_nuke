@@ -971,7 +971,7 @@ mod tests {
         write_file(&preferred_file, b"same-image-bytes");
         write_file(&other_file, b"same-image-bytes");
 
-        let config = ResolvedConfig::new(vec![preferred_dir.clone()]);
+        let config = ResolvedConfig::new(Vec::new(), vec![preferred_dir.clone()], false);
         let (tx, _rx) = unbounded();
 
         let report = scan_for_duplicates(&[temp.path().to_path_buf()], &config, &tx, None).unwrap();
@@ -997,7 +997,11 @@ mod tests {
         write_file(&preferred_a.join("a.jpg"), b"duplicate-bytes");
         write_file(&preferred_b.join("b.jpg"), b"duplicate-bytes");
 
-        let config = ResolvedConfig::new(vec![preferred_a.clone(), preferred_b.clone()]);
+        let config = ResolvedConfig::new(
+            Vec::new(),
+            vec![preferred_a.clone(), preferred_b.clone()],
+            false,
+        );
         let (tx, _rx) = unbounded();
 
         let report = scan_for_duplicates(&[temp.path().to_path_buf()], &config, &tx, None).unwrap();

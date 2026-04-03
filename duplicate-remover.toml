@@ -1,3 +1,9 @@
+scan_roots = [
+  "C:/Photos",
+]
+
+dry_run = true
+
 # Preferred folders win automatically when only one duplicate copy is inside them.
 # If multiple matching files are inside preferred folders, the TUI will ask which one to keep.
 preferred_folders = [

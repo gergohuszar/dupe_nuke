@@ -26,13 +26,20 @@ Exact image duplicate remover written in Rust. It only marks files as duplicates
 `duplicate-remover.toml`
 
 ```toml
+scan_roots = [
+  "C:/Photos",
+  "D:/Archive",
+]
+
+dry_run = true
+
 preferred_folders = [
   "C:/Photos/Keep",
   "D:/Archive/Favorites",
 ]
 ```
 
-Relative paths are resolved from the config file directory.
+`scan_roots` replaces the old requirement to pass paths on every launch. Relative paths are resolved from the config file directory. `dry_run = true` keeps the review/apply flow in simulation mode until you disable it.
 
 On Windows you can use any of these forms:
 
@@ -70,6 +77,7 @@ The loader also accepts common Windows-style backslash paths in double-quoted st
 
 ## TUI
 
+- Setup view: if no scan path is passed and no effective config exists, the session starts with a config wizard and writes `duplicate-remover.toml`.
 - Scan view: progress gauge plus discovery, fingerprinting, hashing, and verification counters.
 - Review view: browse duplicate groups, inspect each file, and choose which file to keep.
 - Apply view: press `a` to delete every non-kept duplicate after all required choices are resolved.
@@ -90,18 +98,26 @@ The loader also accepts common Windows-style backslash paths in double-quoted st
 ## Usage
 
 ```powershell
-cargo run -- --config duplicate-remover.toml C:\Photos
+cargo run -- --config duplicate-remover.toml
 ```
 
 Dry run:
 
 ```powershell
-cargo run -- --dry-run --config duplicate-remover.toml G:\képek
+cargo run -- --dry-run --config duplicate-remover.toml
 ```
+
+First run without a config file:
+
+```powershell
+cargo run
+```
+
+This opens the TUI setup wizard, asks for scan paths and dry-run mode, saves `duplicate-remover.toml`, then starts scanning.
 
 Release build:
 
 ```powershell
 cargo build --release
-.\target\release\duplicate_remover.exe --dry-run --config duplicate-remover.toml G:\képek
+.\target\release\duplicate_remover.exe --config duplicate-remover.toml
 ```
