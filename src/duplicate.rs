@@ -264,37 +264,56 @@ pub fn scan_for_duplicates(
             .push(file);
     }
 
-    let verification_groups = by_hash
+    let hash_groups = by_hash
         .into_values()
         .filter(|group| group.len() > 1)
         .collect::<Vec<_>>();
 
-    progress_tx
-        .send(ScanProgress {
-            phase: ScanPhase::Verifying,
-            discovered_images: scanned_images,
-            hashed_files: hashed_candidates,
-            hash_total: hashed_candidates,
-            verified_groups: 0,
-            verify_total: verification_groups.len(),
-            message: if verification_groups.is_empty() {
-                "No duplicate hashes required byte-for-byte verification".to_string()
-            } else {
-                format!(
-                    "Verifying {} hash matches byte-for-byte",
-                    verification_groups.len()
-                )
-            },
-        })
-        .ok();
+    let groups = if config.byte_by_byte() {
+        progress_tx
+            .send(ScanProgress {
+                phase: ScanPhase::Verifying,
+                discovered_images: scanned_images,
+                hashed_files: hashed_candidates,
+                hash_total: hashed_candidates,
+                verified_groups: 0,
+                verify_total: hash_groups.len(),
+                message: if hash_groups.is_empty() {
+                    "No duplicate hashes required byte-for-byte verification".to_string()
+                } else {
+                    format!(
+                        "Verifying {} hash matches byte-for-byte",
+                        hash_groups.len()
+                    )
+                },
+            })
+            .ok();
 
-    let groups = verify_exact_groups(
-        verification_groups,
-        config,
-        scanned_images,
-        hashed_candidates,
-        progress_tx,
-    )?;
+        verify_exact_groups(
+            hash_groups,
+            config,
+            scanned_images,
+            hashed_candidates,
+            progress_tx,
+        )?
+    } else {
+        progress_tx
+            .send(ScanProgress {
+                phase: ScanPhase::Verifying,
+                discovered_images: scanned_images,
+                hashed_files: hashed_candidates,
+                hash_total: hashed_candidates,
+                verified_groups: hash_groups.len(),
+                verify_total: hash_groups.len(),
+                message: "Hash-only mode: skipping byte-for-byte verification".to_string(),
+            })
+            .ok();
+
+        hash_groups
+            .into_iter()
+            .map(|group| build_duplicate_group(group, config))
+            .collect()
+    };
 
     let duplicate_groups = groups.len();
     let duplicate_files = groups.iter().map(DuplicateGroup::delete_count).sum();
@@ -789,6 +808,19 @@ fn cluster_exact_matches(
         groups.push(build_group(files));
     }
     Ok(groups)
+}
+
+fn build_duplicate_group(mut files: Vec<HashedFile>, config: &ResolvedConfig) -> DuplicateGroup {
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+    let files = files
+        .into_iter()
+        .map(|file| DuplicateFile {
+            preferred: config.is_preferred(&file.path),
+            path: file.path,
+            size: file.size,
+        })
+        .collect::<Vec<_>>();
+    build_group(files)
 }
 
 fn build_group(files: Vec<DuplicateFile>) -> DuplicateGroup {

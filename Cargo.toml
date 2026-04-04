@@ -9,7 +9,6 @@ bincode = "1"
 blake3 = "1"
 clap = { version = "4", features = ["derive"] }
 crossbeam-channel = "0.5"
-crossterm = "0.29"
 ignore = "0.4"
 rayon = "1"
 ratatui = "0.29"

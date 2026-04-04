@@ -7,17 +7,17 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use crossbeam_channel::{Receiver, unbounded};
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
-use crossterm::execute;
-use crossterm::terminal::{
+use ratatui::Terminal;
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::prelude::CrosstermBackend;
+use ratatui::layout::{Constraint, Flex, Layout, Rect};
+use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Gauge, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, Gauge, List, ListItem, ListState, Paragraph, Wrap};
 
 use crate::cache::ScanCache;
 use crate::config::{AppConfig, ResolvedConfig};
@@ -33,16 +33,31 @@ pub fn run(
     dry_run: bool,
 ) -> Result<()> {
     let mut terminal = init_terminal()?;
+    install_panic_hook();
     let result = run_app(&mut terminal, roots, config, cache_path, dry_run);
     restore_terminal(&mut terminal)?;
     result
 }
 
-pub fn run_setup_wizard(config_path: PathBuf, defaults: &ResolvedConfig) -> Result<ResolvedConfig> {
+pub fn run_setup_wizard(
+    config_path: PathBuf,
+    defaults: &ResolvedConfig,
+    missing_keys: &[&str],
+) -> Result<ResolvedConfig> {
     let mut terminal = init_terminal()?;
-    let result = run_setup_app(&mut terminal, config_path, defaults);
+    install_panic_hook();
+    let result = run_setup_app(&mut terminal, config_path, defaults, missing_keys);
     restore_terminal(&mut terminal)?;
     result
+}
+
+fn install_panic_hook() {
+    let original_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        original_hook(info);
+    }));
 }
 
 enum Mode {
@@ -56,7 +71,16 @@ struct ReviewState {
     report: ScanReport,
     selected_group: usize,
     selected_file: usize,
+    group_list_state: ListState,
+    file_list_state: ListState,
     status: String,
+    confirm: Option<ConfirmAction>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfirmAction {
+    Quit,
+    Apply { dry_run: bool },
 }
 
 struct FinishedState {
@@ -77,6 +101,7 @@ enum SetupField {
     ScanRoots,
     PreferredBrowser,
     DryRun,
+    ByteByByte,
     Save,
 }
 
@@ -85,10 +110,15 @@ struct SetupState {
     roots_input: String,
     preferred_input: String,
     dry_run: bool,
+    byte_by_byte: bool,
     selected_field: SetupField,
     status: String,
     preferred_candidates: Vec<PathBuf>,
     preferred_candidate_index: usize,
+    preferred_list_state: ListState,
+    missing_keys: Vec<String>,
+    preferred_loading: bool,
+    preferred_rx: Option<Receiver<Result<Vec<PathBuf>>>>,
 }
 
 impl SetupField {
@@ -97,6 +127,7 @@ impl SetupField {
             Self::ScanRoots => "Scan paths",
             Self::PreferredBrowser => "Preferred folder browser",
             Self::DryRun => "Dry run",
+            Self::ByteByByte => "Byte-by-byte verification",
             Self::Save => "Save",
         }
     }
@@ -105,46 +136,65 @@ impl SetupField {
         match self {
             Self::ScanRoots => Self::PreferredBrowser,
             Self::PreferredBrowser => Self::DryRun,
-            Self::DryRun => Self::Save,
-            Self::Save => Self::Save,
+            Self::DryRun => Self::ByteByByte,
+            Self::ByteByByte => Self::Save,
+            Self::Save => Self::ScanRoots,
         }
     }
 
     fn previous(self) -> Self {
         match self {
-            Self::ScanRoots => Self::ScanRoots,
+            Self::ScanRoots => Self::Save,
             Self::PreferredBrowser => Self::ScanRoots,
             Self::DryRun => Self::PreferredBrowser,
-            Self::Save => Self::DryRun,
+            Self::ByteByByte => Self::DryRun,
+            Self::Save => Self::ByteByByte,
         }
+    }
+
+    fn is_toggle(self) -> bool {
+        matches!(self, Self::DryRun | Self::ByteByByte)
     }
 }
 
 impl SetupState {
-    fn new(config_path: PathBuf, defaults: &ResolvedConfig) -> Self {
+    fn new(config_path: PathBuf, defaults: &ResolvedConfig, missing_keys: &[&str]) -> Self {
         let roots_input = join_paths(defaults.scan_roots());
         let preferred_input = join_paths(defaults.preferred_folders());
-        let status = format!(
-            "Add at least one scan path, then save. Config will be written to {}.",
-            config_path.display()
-        );
+        let status = if missing_keys.is_empty() {
+            format!(
+                "Config will be written to {}.",
+                config_path.display()
+            )
+        } else {
+            format!(
+                "Missing config keys: {}. Review and save to {}.",
+                missing_keys.join(", "),
+                config_path.display()
+            )
+        };
 
         Self {
             config_path,
             roots_input,
             preferred_input,
             dry_run: defaults.dry_run(),
+            byte_by_byte: defaults.byte_by_byte(),
             selected_field: SetupField::ScanRoots,
             status,
             preferred_candidates: Vec::new(),
             preferred_candidate_index: 0,
+            preferred_list_state: ListState::default(),
+            missing_keys: missing_keys.iter().map(|s| s.to_string()).collect(),
+            preferred_loading: false,
+            preferred_rx: None,
         }
     }
 
     fn selected_input_mut(&mut self) -> Option<&mut String> {
         match self.selected_field {
             SetupField::ScanRoots => Some(&mut self.roots_input),
-            SetupField::PreferredBrowser | SetupField::DryRun | SetupField::Save => None,
+            SetupField::PreferredBrowser | SetupField::DryRun | SetupField::ByteByByte | SetupField::Save => None,
         }
     }
 
@@ -168,6 +218,24 @@ impl SetupState {
         };
     }
 
+    fn toggle_byte_by_byte(&mut self) {
+        self.byte_by_byte = !self.byte_by_byte;
+        self.status = if self.byte_by_byte {
+            "Byte-by-byte verification enabled. Slower but guarantees exact matches.".to_string()
+        } else {
+            "Hash-only mode. Faster, relies on BLAKE3 hash (collision is practically impossible)."
+                .to_string()
+        };
+    }
+
+    fn toggle_current_field(&mut self) {
+        match self.selected_field {
+            SetupField::DryRun => self.toggle_dry_run(),
+            SetupField::ByteByByte => self.toggle_byte_by_byte(),
+            _ => {}
+        }
+    }
+
     fn refresh_preferred_candidates_if_needed(&mut self) {
         if matches!(self.selected_field, SetupField::PreferredBrowser) {
             self.refresh_preferred_candidates();
@@ -175,10 +243,46 @@ impl SetupState {
     }
 
     fn refresh_preferred_candidates(&mut self) {
-        match discover_preferred_candidates(
-            self.config_path.parent().unwrap_or_else(|| Path::new(".")),
-            &self.roots_input,
-        ) {
+        let base_dir = self
+            .config_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let roots_input = self.roots_input.clone();
+        let (tx, rx) = unbounded();
+        self.preferred_loading = true;
+        self.preferred_rx = Some(rx);
+        self.status = "Scanning folders...".to_string();
+        std::thread::spawn(move || {
+            let result = discover_preferred_candidates(&base_dir, &roots_input);
+            let _ = tx.send(result);
+        });
+    }
+
+    #[cfg(test)]
+    fn wait_preferred_result(&mut self) {
+        if let Some(rx) = self.preferred_rx.take() {
+            if let Ok(result) = rx.recv() {
+                self.preferred_loading = false;
+                self.apply_preferred_result(result);
+            }
+        }
+    }
+
+    fn drain_preferred_result(&mut self) {
+        let Some(rx) = &self.preferred_rx else {
+            return;
+        };
+        let Ok(result) = rx.try_recv() else {
+            return;
+        };
+        self.preferred_loading = false;
+        self.preferred_rx = None;
+        self.apply_preferred_result(result);
+    }
+
+    fn apply_preferred_result(&mut self, result: Result<Vec<PathBuf>>) {
+        match result {
             Ok(candidates) => {
                 self.preferred_candidates = candidates;
                 if self.preferred_candidates.is_empty() {
@@ -195,10 +299,12 @@ impl SetupState {
                         self.preferred_candidates.len()
                     );
                 }
+                self.sync_preferred_list_state();
             }
             Err(error) => {
                 self.preferred_candidates.clear();
                 self.preferred_candidate_index = 0;
+                self.sync_preferred_list_state();
                 self.status = error.to_string();
             }
         }
@@ -208,6 +314,7 @@ impl SetupState {
         if self.selected_field == SetupField::PreferredBrowser {
             if self.preferred_candidate_index > 0 {
                 self.preferred_candidate_index -= 1;
+                self.sync_preferred_list_state();
             } else {
                 self.move_previous();
             }
@@ -218,9 +325,19 @@ impl SetupState {
         if self.selected_field == SetupField::PreferredBrowser {
             if self.preferred_candidate_index + 1 < self.preferred_candidates.len() {
                 self.preferred_candidate_index += 1;
+                self.sync_preferred_list_state();
             } else {
                 self.move_next();
             }
+        }
+    }
+
+    fn sync_preferred_list_state(&mut self) {
+        if self.preferred_candidates.is_empty() {
+            self.preferred_list_state.select(None);
+        } else {
+            self.preferred_list_state
+                .select(Some(self.preferred_candidate_index));
         }
     }
 
@@ -256,6 +373,7 @@ impl SetupState {
             scan_roots: parse_path_list_input(&self.roots_input),
             preferred_folders: parse_path_list_input(&self.preferred_input),
             dry_run: self.dry_run,
+            byte_by_byte: self.byte_by_byte,
         };
         if app_config.scan_roots.is_empty() {
             return Err(anyhow!("at least one scan path is required"));
@@ -306,7 +424,7 @@ fn run_app(
         drain_scan_progress(&mut app, &progress_rx);
         drain_scan_result(&mut app, &result_rx);
 
-        terminal.draw(|frame| match &app.mode {
+        terminal.draw(|frame| match &mut app.mode {
             Mode::Scanning => draw_scanning(frame, &app.progress, app.tick),
             Mode::Review(review) => draw_review(frame, review),
             Mode::Finished(finished) => draw_finished(frame, finished),
@@ -330,11 +448,13 @@ fn run_setup_app(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     config_path: PathBuf,
     defaults: &ResolvedConfig,
+    missing_keys: &[&str],
 ) -> Result<ResolvedConfig> {
-    let mut setup = SetupState::new(config_path, defaults);
+    let mut setup = SetupState::new(config_path, defaults, missing_keys);
 
     loop {
-        terminal.draw(|frame| draw_setup(frame, &setup))?;
+        setup.drain_preferred_result();
+        terminal.draw(|frame| draw_setup(frame, &mut setup))?;
 
         if event::poll(Duration::from_millis(100))? {
             match event::read()? {
@@ -368,11 +488,11 @@ enum SetupAction {
 fn handle_setup_key_event(setup: &mut SetupState, key: KeyCode) -> SetupAction {
     match key {
         KeyCode::Esc => SetupAction::Cancel,
-        KeyCode::Left if setup.selected_field != SetupField::DryRun => {
+        KeyCode::Left if !setup.selected_field.is_toggle() => {
             setup.move_previous();
             SetupAction::None
         }
-        KeyCode::Right if setup.selected_field != SetupField::DryRun => {
+        KeyCode::Right if !setup.selected_field.is_toggle() => {
             setup.move_next();
             SetupAction::None
         }
@@ -400,21 +520,17 @@ fn handle_setup_key_event(setup: &mut SetupState, key: KeyCode) -> SetupAction {
             }
             SetupAction::None
         }
-        KeyCode::Left => {
-            if setup.selected_field == SetupField::DryRun {
-                setup.toggle_dry_run();
-            }
+        KeyCode::Left if setup.selected_field.is_toggle() => {
+            setup.toggle_current_field();
             SetupAction::None
         }
-        KeyCode::Right => {
-            if setup.selected_field == SetupField::DryRun {
-                setup.toggle_dry_run();
-            }
+        KeyCode::Right if setup.selected_field.is_toggle() => {
+            setup.toggle_current_field();
             SetupAction::None
         }
         KeyCode::Enter => match setup.selected_field {
-            SetupField::DryRun => {
-                setup.toggle_dry_run();
+            SetupField::DryRun | SetupField::ByteByByte => {
+                setup.toggle_current_field();
                 SetupAction::None
             }
             SetupField::PreferredBrowser => {
@@ -440,8 +556,8 @@ fn handle_setup_key_event(setup: &mut SetupState, key: KeyCode) -> SetupAction {
             SetupAction::None
         }
         KeyCode::Char(' ') => {
-            if setup.selected_field == SetupField::DryRun {
-                setup.toggle_dry_run();
+            if setup.selected_field.is_toggle() {
+                setup.toggle_current_field();
             } else if setup.selected_field == SetupField::PreferredBrowser {
                 setup.toggle_current_preferred_candidate();
             } else if let Some(input) = setup.selected_input_mut() {
@@ -502,7 +618,10 @@ fn drain_scan_result(app: &mut App, rx: &Receiver<Result<ScanReport>>) {
                         report,
                         selected_group: 0,
                         selected_file: 0,
+                        group_list_state: ListState::default().with_selected(Some(0)),
+                        file_list_state: ListState::default().with_selected(Some(0)),
                         status,
+                        confirm: None,
                     });
                 }
             }
@@ -519,35 +638,73 @@ fn handle_key_event(app: &mut App, key: KeyCode) -> Result<()> {
             KeyCode::Char('q') | KeyCode::Esc => app.should_quit = true,
             _ => {}
         },
-        Mode::Review(review) => match key {
-            KeyCode::Char('q') | KeyCode::Esc => app.should_quit = true,
-            KeyCode::Up | KeyCode::Char('k') => review.select_previous_group(app.dry_run),
-            KeyCode::Down | KeyCode::Char('j') => review.select_next_group(app.dry_run),
-            KeyCode::Left | KeyCode::Char('h') => review.select_previous_file(app.dry_run),
-            KeyCode::Right | KeyCode::Char('l') => review.select_next_file(app.dry_run),
-            KeyCode::Enter | KeyCode::Char(' ') => review.confirm_selection(app.dry_run),
-            KeyCode::Char('n') => review.select_next_unresolved(app.dry_run),
-            KeyCode::Char('a') => {
-                if review.report.unresolved_groups() > 0 {
-                    review.status = format!(
-                        "{} group(s) still require a keep choice before deletion",
-                        review.report.unresolved_groups()
-                    );
-                } else {
-                    let mode = if app.dry_run {
-                        DeleteMode::DryRun
-                    } else {
-                        DeleteMode::Delete
-                    };
-                    let delete_report = apply_deletions(&review.report.groups, mode)?;
-                    app.mode = Mode::Finished(FinishedState {
-                        report: review.report.clone(),
-                        delete_report: Some(delete_report),
-                    });
+        Mode::Review(review) => {
+            if review.confirm.is_some() {
+                match key {
+                    KeyCode::Char('y') | KeyCode::Enter => {
+                        let action = review.confirm.take().unwrap();
+                        match action {
+                            ConfirmAction::Quit => app.should_quit = true,
+                            ConfirmAction::Apply { .. } => {
+                                let mode = if app.dry_run {
+                                    DeleteMode::DryRun
+                                } else {
+                                    DeleteMode::Delete
+                                };
+                                let old_mode =
+                                    std::mem::replace(&mut app.mode, Mode::Scanning);
+                                let Mode::Review(review) = old_mode else {
+                                    unreachable!();
+                                };
+                                let delete_report =
+                                    apply_deletions(&review.report.groups, mode)?;
+                                app.mode = Mode::Finished(FinishedState {
+                                    report: review.report,
+                                    delete_report: Some(delete_report),
+                                });
+                            }
+                        }
+                    }
+                    KeyCode::Char('n') | KeyCode::Esc => {
+                        review.confirm = None;
+                    }
+                    _ => {}
+                }
+            } else {
+                match key {
+                    KeyCode::Char('q') | KeyCode::Esc => {
+                        review.confirm = Some(ConfirmAction::Quit);
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        review.select_previous_group(app.dry_run);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        review.select_next_group(app.dry_run);
+                    }
+                    KeyCode::Left | KeyCode::Char('h') => {
+                        review.select_previous_file(app.dry_run);
+                    }
+                    KeyCode::Right | KeyCode::Char('l') => {
+                        review.select_next_file(app.dry_run);
+                    }
+                    KeyCode::Enter | KeyCode::Char(' ') => {
+                        review.confirm_selection(app.dry_run);
+                    }
+                    KeyCode::Char('n') => review.select_next_unresolved(app.dry_run),
+                    KeyCode::Char('a') => {
+                        if review.report.unresolved_groups() > 0 {
+                            review.status = format!(
+                                "{} group(s) still require a keep choice before deletion",
+                                review.report.unresolved_groups()
+                            );
+                        } else {
+                            review.confirm = Some(ConfirmAction::Apply { dry_run: app.dry_run });
+                        }
+                    }
+                    _ => {}
                 }
             }
-            _ => {}
-        },
+        }
         Mode::Finished(_) => match key {
             KeyCode::Char('q') | KeyCode::Esc | KeyCode::Enter => app.should_quit = true,
             _ => {}
@@ -574,6 +731,7 @@ impl ReviewState {
         if self.selected_group > 0 {
             self.selected_group -= 1;
             self.selected_file = 0;
+            self.sync_list_states();
             self.refresh_status(dry_run);
         }
     }
@@ -582,6 +740,7 @@ impl ReviewState {
         if self.selected_group + 1 < self.report.groups.len() {
             self.selected_group += 1;
             self.selected_file = 0;
+            self.sync_list_states();
             self.refresh_status(dry_run);
         }
     }
@@ -589,6 +748,7 @@ impl ReviewState {
     fn select_previous_file(&mut self, dry_run: bool) {
         if self.selected_file > 0 {
             self.selected_file -= 1;
+            self.sync_list_states();
             self.refresh_status(dry_run);
         }
     }
@@ -596,6 +756,7 @@ impl ReviewState {
     fn select_next_file(&mut self, dry_run: bool) {
         if self.selected_file + 1 < self.current_group().files.len() {
             self.selected_file += 1;
+            self.sync_list_states();
             self.refresh_status(dry_run);
         }
     }
@@ -619,8 +780,14 @@ impl ReviewState {
         {
             self.selected_group = index;
             self.selected_file = 0;
+            self.sync_list_states();
             self.refresh_status(dry_run);
         }
+    }
+
+    fn sync_list_states(&mut self) {
+        self.group_list_state.select(Some(self.selected_group));
+        self.file_list_state.select(Some(self.selected_file));
     }
 
     fn confirm_selection(&mut self, dry_run: bool) {
@@ -660,46 +827,48 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result
     Ok(())
 }
 
-fn draw_setup(frame: &mut ratatui::Frame<'_>, setup: &SetupState) {
+fn draw_setup(frame: &mut ratatui::Frame<'_>, setup: &mut SetupState) {
     let area = frame.area();
     let instructions_height = if area.height < 24 { 5 } else { 7 };
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Length(instructions_height),
-            Constraint::Min(10),
-            Constraint::Length(3),
-        ])
-        .split(area);
+    let chunks = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Length(instructions_height),
+        Constraint::Min(10),
+        Constraint::Length(3),
+    ])
+    .split(area);
 
     let title = Paragraph::new("Initial setup").block(
-        Block::default()
-            .borders(Borders::ALL)
+        Block::bordered()
             .title("Configuration Wizard"),
     );
     frame.render_widget(title, chunks[0]);
 
-    let instructions = Paragraph::new(vec![
-        Line::from("No effective scan path is configured yet."),
-        Line::from("Enter one or more paths separated by ';'."),
-        Line::from("Tab, Enter, Left, Right, Up, Down: move between fields"),
-        Line::from("Space/Enter on folder list: toggle preferred folder."),
-        Line::from("r: refresh from scan paths  Esc: cancel setup"),
-    ])
+    let mut instruction_lines = Vec::new();
+    if !setup.missing_keys.is_empty() {
+        instruction_lines.push(Line::from(Span::styled(
+            format!("Missing config keys: {}", setup.missing_keys.join(", ")),
+            Style::default().fg(Color::Yellow),
+        )));
+    }
+    instruction_lines.extend([
+        Line::from("Review settings below, then save. Paths separated by ';'."),
+        Line::from("Tab/Enter/Arrow keys: navigate  Space/Enter: toggle options"),
+        Line::from("r: refresh folder browser  Esc: cancel setup"),
+    ]);
+    let instructions = Paragraph::new(instruction_lines)
     .wrap(Wrap { trim: true })
-    .block(Block::default().borders(Borders::ALL).title("How to use"));
+    .block(Block::bordered().title("How to use"));
     frame.render_widget(instructions, chunks[1]);
 
-    let body = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(4),
-            Constraint::Min(5),
-            Constraint::Length(3),
-            Constraint::Length(3),
-        ])
-        .split(chunks[2]);
+    let body = Layout::vertical([
+        Constraint::Length(4),
+        Constraint::Min(5),
+        Constraint::Length(3),
+        Constraint::Length(3),
+        Constraint::Length(3),
+    ])
+    .split(chunks[2]);
 
     let roots_selected = setup.selected_field == SetupField::ScanRoots;
     let roots_width = body[0].width.saturating_sub(2) as usize;
@@ -720,13 +889,9 @@ fn draw_setup(frame: &mut ratatui::Frame<'_>, setup: &SetupState) {
     );
 
     let selected_preferred = setup.current_preferred_selections();
-    let browser_capacity = body[1].height.saturating_sub(2) as usize;
-    let (browser_start, browser_end) = visible_window(
-        setup.preferred_candidate_index,
-        setup.preferred_candidates.len(),
-        browser_capacity,
-    );
-    let browser_items = if setup.preferred_candidates.is_empty() {
+    let browser_items = if setup.preferred_loading {
+        vec![ListItem::new("Scanning folders...")]
+    } else if setup.preferred_candidates.is_empty() {
         vec![ListItem::new(
             "No folders available. Add scan paths, then press r here.",
         )]
@@ -734,16 +899,9 @@ fn draw_setup(frame: &mut ratatui::Frame<'_>, setup: &SetupState) {
         setup
             .preferred_candidates
             .iter()
-            .enumerate()
-            .skip(browser_start)
-            .take(browser_end.saturating_sub(browser_start))
-            .map(|(index, path)| {
+            .map(|path| {
                 let marked = selected_preferred.contains(path);
-                let selected = setup.selected_field == SetupField::PreferredBrowser
-                    && index == setup.preferred_candidate_index;
-                let style = if selected {
-                    active_fill_style()
-                } else if marked {
+                let style = if marked {
                     Style::default().fg(Color::Green)
                 } else {
                     Style::default()
@@ -757,13 +915,17 @@ fn draw_setup(frame: &mut ratatui::Frame<'_>, setup: &SetupState) {
             })
             .collect::<Vec<_>>()
     };
-    frame.render_widget(
-        List::new(browser_items).block(setup_block(
+    let browser_list = List::new(browser_items)
+        .block(setup_block(
             "Preferred folder browser",
             setup.selected_field == SetupField::PreferredBrowser,
-        )),
-        body[1],
-    );
+        ))
+        .highlight_style(if setup.selected_field == SetupField::PreferredBrowser {
+            active_fill_style()
+        } else {
+            Style::default()
+        });
+    frame.render_stateful_widget(browser_list, body[1], &mut setup.preferred_list_state);
 
     let dry_run_style = if setup.selected_field == SetupField::DryRun {
         active_fill_style()
@@ -786,10 +948,31 @@ fn draw_setup(frame: &mut ratatui::Frame<'_>, setup: &SetupState) {
         body[2],
     );
 
+    let byte_by_byte_style = if setup.selected_field == SetupField::ByteByByte {
+        active_fill_style()
+    } else {
+        Style::default()
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            format!(
+                "{} {}",
+                if setup.byte_by_byte { "[x]" } else { "[ ]" },
+                "Byte-by-byte verification"
+            ),
+            byte_by_byte_style,
+        )))
+        .block(setup_block(
+            "Verification",
+            setup.selected_field == SetupField::ByteByByte,
+        )),
+        body[3],
+    );
+
     let save_style = if setup.selected_field == SetupField::Save {
         active_fill_style()
     } else {
-        Style::default().add_modifier(Modifier::BOLD)
+        Style::default().bold()
     };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
@@ -800,7 +983,7 @@ fn draw_setup(frame: &mut ratatui::Frame<'_>, setup: &SetupState) {
             "Action",
             setup.selected_field == SetupField::Save,
         )),
-        body[3],
+        body[4],
     );
 
     frame.render_widget(
@@ -818,7 +1001,7 @@ fn draw_setup(frame: &mut ratatui::Frame<'_>, setup: &SetupState) {
             )),
         ])
         .wrap(Wrap { trim: true })
-        .block(Block::default().borders(Borders::ALL).title("Status")),
+        .block(Block::bordered().title("Status")),
         chunks[3],
     );
 
@@ -835,22 +1018,20 @@ fn draw_setup(frame: &mut ratatui::Frame<'_>, setup: &SetupState) {
 
 fn draw_scanning(frame: &mut ratatui::Frame<'_>, progress: &ScanProgress, tick: usize) {
     let area = frame.area();
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Length(3),
-            Constraint::Length(8),
-            Constraint::Min(3),
-        ])
-        .split(area);
+    let chunks = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Length(3),
+        Constraint::Length(8),
+        Constraint::Min(3),
+    ])
+    .split(area);
 
     let title = Paragraph::new("Exact image duplicate scan")
-        .block(Block::default().borders(Borders::ALL).title("Status"));
+        .block(Block::bordered().title("Status"));
     frame.render_widget(title, chunks[0]);
 
     let gauge = Gauge::default()
-        .block(Block::default().borders(Borders::ALL).title("Progress"))
+        .block(Block::bordered().title("Progress"))
         .gauge_style(Style::default().fg(Color::Cyan))
         .ratio(animated_ratio(progress, tick))
         .label(progress.message.clone());
@@ -876,20 +1057,18 @@ fn draw_scanning(frame: &mut ratatui::Frame<'_>, progress: &ScanProgress, tick: 
     ];
     let paragraph = Paragraph::new(stats)
         .wrap(Wrap { trim: true })
-        .block(Block::default().borders(Borders::ALL).title("Details"));
+        .block(Block::bordered().title("Details"));
     frame.render_widget(paragraph, chunks[2]);
 }
 
-fn draw_review(frame: &mut ratatui::Frame<'_>, review: &ReviewState) {
+fn draw_review(frame: &mut ratatui::Frame<'_>, review: &mut ReviewState) {
     let area = frame.area();
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(4),
-            Constraint::Min(10),
-            Constraint::Length(4),
-        ])
-        .split(area);
+    let chunks = Layout::vertical([
+        Constraint::Length(4),
+        Constraint::Min(10),
+        Constraint::Length(4),
+    ])
+    .split(area);
 
     let summary = Paragraph::new(vec![
         Line::from(format!(
@@ -903,43 +1082,26 @@ fn draw_review(frame: &mut ratatui::Frame<'_>, review: &ReviewState) {
             review.report.scanned_images, review.report.hashed_candidates
         )),
     ])
-    .block(Block::default().borders(Borders::ALL).title("Scan Summary"));
+    .block(Block::bordered().title("Scan Summary"));
     frame.render_widget(summary, chunks[0]);
 
-    let content = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
+    let content = Layout::horizontal([Constraint::Percentage(38), Constraint::Percentage(62)])
         .split(chunks[1]);
 
-    let group_capacity = content[0].height.saturating_sub(2) as usize;
-    let (group_start, group_end) = visible_window(
-        review.selected_group,
-        review.report.groups.len(),
-        group_capacity,
-    );
     let group_items = review
         .report
         .groups
         .iter()
         .enumerate()
-        .skip(group_start)
-        .take(group_end.saturating_sub(group_start))
         .map(|(index, group)| {
-            let prefix = if index == review.selected_group {
-                "> "
-            } else {
-                "  "
-            };
             let marker = if group.unresolved() { "!" } else { " " };
             let text = format!(
-                "{prefix}[{marker}] Group {} | {} files | {}",
+                "[{marker}] Group {} | {} files | {}",
                 index + 1,
                 group.files.len(),
                 format_bytes(group.reclaimable_bytes())
             );
-            let style = if index == review.selected_group {
-                Style::default().bg(Color::DarkGray).fg(Color::White)
-            } else if group.unresolved() {
+            let style = if group.unresolved() {
                 Style::default().fg(Color::Yellow)
             } else {
                 Style::default()
@@ -947,35 +1109,32 @@ fn draw_review(frame: &mut ratatui::Frame<'_>, review: &ReviewState) {
             ListItem::new(text).style(style)
         })
         .collect::<Vec<_>>();
-    let groups =
-        List::new(group_items).block(Block::default().borders(Borders::ALL).title(format!(
+    let groups = List::new(group_items)
+        .block(Block::bordered().title(format!(
             "Duplicate Groups ({}/{})",
             review.selected_group + 1,
             review.report.groups.len()
-        )));
-    frame.render_widget(groups, content[0]);
+        )))
+        .highlight_symbol("> ")
+        .highlight_style(Style::default().bg(Color::DarkGray).fg(Color::White));
+    frame.render_stateful_widget(groups, content[0], &mut review.group_list_state);
 
     let current_group = review.current_group();
-    let file_capacity = content[1].height.saturating_sub(2) as usize;
-    let (file_start, file_end) = visible_window(
-        review.selected_file,
-        current_group.files.len(),
-        file_capacity,
-    );
     let file_items = current_group
         .files
         .iter()
         .enumerate()
-        .skip(file_start)
-        .take(file_end.saturating_sub(file_start))
-        .map(|(index, file)| make_file_item(index, file, current_group, review.selected_file))
+        .map(|(index, file)| make_file_item(index, file, current_group))
         .collect::<Vec<_>>();
-    let files = List::new(file_items).block(Block::default().borders(Borders::ALL).title(format!(
-        "Files ({}/{})",
-        review.selected_file + 1,
-        current_group.files.len()
-    )));
-    frame.render_widget(files, content[1]);
+    let files = List::new(file_items)
+        .block(Block::bordered().title(format!(
+            "Files ({}/{})",
+            review.selected_file + 1,
+            current_group.files.len()
+        )))
+        .highlight_symbol("> ")
+        .highlight_style(Style::default().bg(Color::DarkGray).fg(Color::White));
+    frame.render_stateful_widget(files, content[1], &mut review.file_list_state);
 
     let footer = Paragraph::new(vec![
         Line::from(review.status.clone()),
@@ -984,8 +1143,69 @@ fn draw_review(frame: &mut ratatui::Frame<'_>, review: &ReviewState) {
         ),
     ])
     .wrap(Wrap { trim: true })
-    .block(Block::default().borders(Borders::ALL).title("Review"));
+    .block(Block::bordered().title("Review"));
     frame.render_widget(footer, chunks[2]);
+
+    if let Some(action) = review.confirm {
+        draw_confirm_modal(frame, action, review);
+    }
+}
+
+fn draw_confirm_modal(
+    frame: &mut ratatui::Frame<'_>,
+    action: ConfirmAction,
+    review: &ReviewState,
+) {
+    let area = centered_rect(50, 30, frame.area());
+
+    let (title, lines) = match action {
+        ConfirmAction::Quit => (
+            "Quit",
+            vec![
+                Line::from("Are you sure you want to quit?"),
+                Line::from("Any unsaved changes will be lost."),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "y / Enter: confirm    n / Esc: cancel",
+                    Style::default().fg(Color::DarkGray),
+                )),
+            ],
+        ),
+        ConfirmAction::Apply { dry_run } => {
+            let (verb, warning) = if dry_run {
+                ("simulate deletion of", "Dry run mode: no files will be removed.")
+            } else {
+                ("delete", "This action cannot be undone.")
+            };
+            (
+                "Confirm",
+                vec![
+                    Line::from(format!(
+                        "About to {} {} file(s) ({})",
+                        verb,
+                        review.report.duplicate_files,
+                        format_bytes(review.report.reclaimable_bytes),
+                    )),
+                    Line::from(warning),
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        "y / Enter: confirm    n / Esc: cancel",
+                        Style::default().fg(Color::DarkGray),
+                    )),
+                ],
+            )
+        }
+    };
+
+    let block = Block::bordered()
+        .title(title)
+        .border_style(Style::default().fg(Color::Yellow));
+    let paragraph = Paragraph::new(lines)
+        .wrap(Wrap { trim: true })
+        .block(block);
+
+    frame.render_widget(ratatui::widgets::Clear, area);
+    frame.render_widget(paragraph, area);
 }
 
 fn draw_finished(frame: &mut ratatui::Frame<'_>, finished: &FinishedState) {
@@ -1042,7 +1262,7 @@ fn draw_finished(frame: &mut ratatui::Frame<'_>, finished: &FinishedState) {
 
     let paragraph = Paragraph::new(lines)
         .wrap(Wrap { trim: true })
-        .block(Block::default().borders(Borders::ALL).title("Summary"));
+        .block(Block::bordered().title("Summary"));
     frame.render_widget(paragraph, area);
 }
 
@@ -1051,7 +1271,7 @@ fn draw_error(frame: &mut ratatui::Frame<'_>, message: &str) {
     let paragraph = Paragraph::new(vec![
         Line::from(Span::styled(
             "The scan failed.",
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            Style::default().fg(Color::Red).bold(),
         )),
         Line::from(""),
         Line::from(message.to_string()),
@@ -1059,7 +1279,7 @@ fn draw_error(frame: &mut ratatui::Frame<'_>, message: &str) {
         Line::from("Press Enter, Esc, or q to exit."),
     ])
     .wrap(Wrap { trim: true })
-    .block(Block::default().borders(Borders::ALL).title("Error"));
+    .block(Block::bordered().title("Error"));
     frame.render_widget(paragraph, area);
 }
 
@@ -1067,25 +1287,18 @@ fn make_file_item(
     index: usize,
     file: &DuplicateFile,
     group: &DuplicateGroup,
-    selected_file: usize,
 ) -> ListItem<'static> {
-    let selected = index == selected_file;
     let keep = index == group.keep_index;
-    let prefix = if selected { "> " } else { "  " };
     let action = if keep { "KEEP" } else { "DROP" };
     let preferred = if file.preferred { " preferred" } else { "" };
     let text = format!(
-        "{prefix}{action:<4} | {} | {}{}",
+        "{action:<4} | {} | {}{}",
         format_bytes(file.size),
         file.path.display(),
         preferred
     );
-    let style = if selected {
-        Style::default().bg(Color::DarkGray).fg(Color::White)
-    } else if keep {
-        Style::default()
-            .fg(Color::Green)
-            .add_modifier(Modifier::BOLD)
+    let style = if keep {
+        Style::default().fg(Color::Green).bold()
     } else if file.preferred {
         Style::default().fg(Color::Yellow)
     } else {
@@ -1125,23 +1338,13 @@ fn phase_progress_label(phase: &ScanPhase) -> &'static str {
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
-    let vertical = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Percentage((100 - percent_y) / 2),
-            Constraint::Percentage(percent_y),
-            Constraint::Percentage((100 - percent_y) / 2),
-        ])
+    let vertical = Layout::vertical([Constraint::Percentage(percent_y)])
+        .flex(Flex::Center)
         .split(area);
 
-    Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage((100 - percent_x) / 2),
-            Constraint::Percentage(percent_x),
-            Constraint::Percentage((100 - percent_x) / 2),
-        ])
-        .split(vertical[1])[1]
+    Layout::horizontal([Constraint::Percentage(percent_x)])
+        .flex(Flex::Center)
+        .split(vertical[0])[0]
 }
 
 fn accepts_key_event(kind: KeyEventKind) -> bool {
@@ -1149,12 +1352,12 @@ fn accepts_key_event(kind: KeyEventKind) -> bool {
 }
 
 fn setup_block(title: &'static str, selected: bool) -> Block<'static> {
-    let block = Block::default().borders(Borders::ALL).title(if selected {
+    let block = Block::bordered().title(if selected {
         Span::styled(
             title,
             Style::default()
                 .fg(Color::Green)
-                .add_modifier(Modifier::BOLD),
+                .bold(),
         )
     } else {
         Span::raw(title)
@@ -1170,7 +1373,7 @@ fn active_fill_style() -> Style {
     Style::default()
         .bg(Color::Green)
         .fg(Color::Black)
-        .add_modifier(Modifier::BOLD)
+        .bold()
 }
 
 fn make_setup_field_lines(value: &str, selected: bool, width: usize) -> Vec<Line<'static>> {
@@ -1276,20 +1479,6 @@ fn discover_preferred_candidates(base_dir: &Path, roots_input: &str) -> Result<V
     Ok(candidates.into_iter().collect())
 }
 
-fn visible_window(selected: usize, total: usize, capacity: usize) -> (usize, usize) {
-    if total == 0 || capacity == 0 {
-        return (0, total);
-    }
-
-    let half = capacity / 2;
-    let mut start = selected.saturating_sub(half);
-    let end = (start + capacity).min(total);
-    if end - start < capacity {
-        start = end.saturating_sub(capacity);
-    }
-    (start, end)
-}
-
 fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut value = bytes as f64;
@@ -1341,7 +1530,10 @@ mod tests {
             },
             selected_group: 0,
             selected_file: 1,
+            group_list_state: ListState::default().with_selected(Some(0)),
+            file_list_state: ListState::default().with_selected(Some(1)),
             status: String::new(),
+            confirm: None,
         };
 
         review.confirm_selection(false);
@@ -1380,7 +1572,10 @@ mod tests {
             },
             selected_group: 0,
             selected_file: 0,
+            group_list_state: ListState::default().with_selected(Some(0)),
+            file_list_state: ListState::default().with_selected(Some(0)),
             status: String::new(),
+            confirm: None,
         };
 
         review.refresh_status(true);
@@ -1407,6 +1602,7 @@ mod tests {
         let mut setup = SetupState::new(
             PathBuf::from("duplicate-remover.toml"),
             &ResolvedConfig::default(),
+            &[],
         );
 
         handle_setup_key_event(&mut setup, KeyCode::Char('k'));
@@ -1440,10 +1636,12 @@ mod tests {
         let mut setup = SetupState::new(
             temp.path().join("duplicate-remover.toml"),
             &ResolvedConfig::default(),
+            &[],
         );
         setup.roots_input = "scan".to_string();
         setup.selected_field = SetupField::PreferredBrowser;
         setup.refresh_preferred_candidates();
+        setup.wait_preferred_result();
 
         let keep_path = fs::canonicalize(&keep).unwrap();
         setup.preferred_candidate_index = setup
@@ -1461,6 +1659,7 @@ mod tests {
         let mut setup = SetupState::new(
             PathBuf::from("duplicate-remover.toml"),
             &ResolvedConfig::default(),
+            &[],
         );
         setup.selected_field = SetupField::PreferredBrowser;
         setup.preferred_candidates = vec![PathBuf::from("scan"), PathBuf::from("scan\\keep")];

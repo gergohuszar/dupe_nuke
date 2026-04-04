@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use duplicate_remover::config::{default_config_path, load_config, resolve_scan_roots};
+use duplicate_remover::config::{default_config_path, load_config, missing_config_keys, resolve_scan_roots};
 use duplicate_remover::tui;
 
 #[derive(Debug, Parser)]
@@ -27,8 +27,9 @@ fn main() -> Result<()> {
     let config_path = resolve_config_path(cli.config.as_deref())?;
     let mut config = load_config(cli.config.as_deref())?.unwrap_or_default();
 
-    if cli.roots.is_empty() && config.scan_roots().is_empty() {
-        config = tui::run_setup_wizard(config_path.clone(), &config)?;
+    let missing = missing_config_keys(&config_path);
+    if cli.roots.is_empty() && (config.scan_roots().is_empty() || !missing.is_empty()) {
+        config = tui::run_setup_wizard(config_path.clone(), &config, &missing)?;
     }
 
     let roots = if cli.roots.is_empty() {

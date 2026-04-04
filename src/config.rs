@@ -15,6 +15,12 @@ pub struct AppConfig {
     pub preferred_folders: Vec<PathBuf>,
     #[serde(default)]
     pub dry_run: bool,
+    #[serde(default = "default_true")]
+    pub byte_by_byte: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -22,6 +28,7 @@ pub struct ResolvedConfig {
     scan_roots: Vec<PathBuf>,
     preferred_folders: Vec<PathBuf>,
     dry_run: bool,
+    byte_by_byte: bool,
 }
 
 impl AppConfig {
@@ -61,6 +68,7 @@ impl AppConfig {
             scan_roots,
             preferred_folders,
             dry_run: self.dry_run,
+            byte_by_byte: self.byte_by_byte,
         })
     }
 }
@@ -79,7 +87,12 @@ impl ResolvedConfig {
             scan_roots,
             preferred_folders,
             dry_run,
+            byte_by_byte: true,
         }
+    }
+
+    pub fn byte_by_byte(&self) -> bool {
+        self.byte_by_byte
     }
 
     pub fn scan_roots(&self) -> &[PathBuf] {
@@ -96,9 +109,10 @@ impl ResolvedConfig {
 
     pub fn is_preferred(&self, path: &Path) -> bool {
         let path = normalize_runtime_path(path);
-        self.preferred_folders
-            .iter()
-            .any(|folder| path.starts_with(folder))
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        self.preferred_folders.iter().any(|folder| parent == folder)
     }
 }
 
@@ -126,6 +140,24 @@ pub fn load_config(path: Option<&Path>) -> Result<Option<ResolvedConfig>> {
             }
         }
     }
+}
+
+const ALL_CONFIG_KEYS: &[&str] = &["scan_roots", "preferred_folders", "dry_run", "byte_by_byte"];
+
+pub fn missing_config_keys(path: &Path) -> Vec<&'static str> {
+    let content = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(_) => return ALL_CONFIG_KEYS.to_vec(),
+    };
+    let table: toml::Table = match content.parse() {
+        Ok(table) => table,
+        Err(_) => return ALL_CONFIG_KEYS.to_vec(),
+    };
+    ALL_CONFIG_KEYS
+        .iter()
+        .filter(|key| !table.contains_key(**key) && !(**key == "scan_roots" && table.contains_key("roots")))
+        .copied()
+        .collect()
 }
 
 pub fn resolve_scan_roots(base_dir: &Path, roots: &[PathBuf]) -> Result<Vec<PathBuf>> {
@@ -257,6 +289,7 @@ mod tests {
             scan_roots: Vec::new(),
             preferred_folders: vec![PathBuf::from("keep")],
             dry_run: false,
+            ..Default::default()
         };
         let resolved = config.resolve(temp.path()).unwrap();
 
@@ -323,6 +356,7 @@ mod tests {
             scan_roots: vec![PathBuf::from("scan")],
             preferred_folders: Vec::new(),
             dry_run: false,
+            ..Default::default()
         };
 
         let resolved = config.resolve(temp.path()).unwrap();
@@ -354,6 +388,7 @@ mod tests {
             scan_roots: vec![PathBuf::from("scan")],
             preferred_folders: vec![PathBuf::from("keep")],
             dry_run: true,
+            ..Default::default()
         };
 
         config.save_to_path(&config_path).unwrap();
