@@ -119,6 +119,7 @@ struct SetupState {
     missing_keys: Vec<String>,
     preferred_loading: bool,
     preferred_rx: Option<Receiver<Result<Vec<PathBuf>>>>,
+    last_scanned_roots: Option<String>,
 }
 
 impl SetupField {
@@ -188,6 +189,7 @@ impl SetupState {
             missing_keys: missing_keys.iter().map(|s| s.to_string()).collect(),
             preferred_loading: false,
             preferred_rx: None,
+            last_scanned_roots: None,
         }
     }
 
@@ -238,7 +240,13 @@ impl SetupState {
 
     fn refresh_preferred_candidates_if_needed(&mut self) {
         if matches!(self.selected_field, SetupField::PreferredBrowser) {
-            self.refresh_preferred_candidates();
+            let already_current = self
+                .last_scanned_roots
+                .as_ref()
+                .is_some_and(|last| *last == self.roots_input);
+            if !already_current {
+                self.refresh_preferred_candidates();
+            }
         }
     }
 
@@ -249,6 +257,7 @@ impl SetupState {
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
         let roots_input = self.roots_input.clone();
+        self.last_scanned_roots = Some(roots_input.clone());
         let (tx, rx) = unbounded();
         self.preferred_loading = true;
         self.preferred_rx = Some(rx);
